@@ -7,6 +7,7 @@
 | 文件 | 说明 |
 |---|---|
 | `tunnel.sh` | 单文件安装/维护脚本：部署服务端或客户端、多客户端注册令牌、维护参数、重启服务、开机自启 |
+| `repair-rathole.sh` | 修复 Linux x86_64 服务端 rathole 缺少 `libssl.so.3` 启动失败（改用官方静态 musl v0.4.8，保留备份） |
 | `OPERATIONS_MANUAL.md` | 中文运维手册（默认虚拟网段 `10.0.0.x`、隧道端口 `8443`） |
 | `render.py` | 控制机侧清单校验与配置 bundle 渲染器 |
 | `init_inventory.py` | 生成随机密钥的清单生成器（仅全新部署使用） |
@@ -36,6 +37,22 @@ curl.exe -fsSL https://raw.githubusercontent.com/izysq/reality-hub-spoke-manual/
 - **Ctrl+C 退出**：在脚本菜单/提示处按 `Ctrl+C` 可立即退出并清理临时目录。
 - 自动启动：Linux systemd、macOS launchd、Windows Task Scheduler。
 - 不修改现有防火墙、云安全组、路由、sysctl、内核模块、全局 limits 或现有业务；遇到冲突停止并提示。
+
+## 修复服务端 rathole 缺少 libssl.so.3
+
+如果 hub 上 `systemctl status rathole-server` 出现：
+
+```text
+/usr/local/bin/rathole: error while loading shared libraries: libssl.so.3: cannot open shared object file
+```
+
+执行修复脚本（Linux x86_64，替换为官方静态 musl rathole v0.4.8，带 SHA-256 校验并备份旧二进制）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/izysq/reality-hub-spoke-manual/main/repair-rathole.sh -o /tmp/repair-rathole.sh && sudo bash /tmp/repair-rathole.sh
+```
+
+脚本只替换 `/usr/local/bin/rathole` 并重启 `rathole-server.service`，不修改配置、令牌、防火墙或其他业务。
 
 ## 注意
 
