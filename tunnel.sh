@@ -18,6 +18,8 @@
 set -u
 
 SCRIPT_PATH="$(cd "$(dirname "$0")" 2>/dev/null && pwd)/$(basename "$0")"
+TUNNEL_SCRIPT_VERSION="2026122401"
+TUNNEL_UPDATE_URL="${TUNNEL_UPDATE_URL:-https://raw.githubusercontent.com/izysq/reality-hub-spoke-manual/main/tunnel.sh}"
 TMP_DIR=""
 cleanup_tmp() {
   if [ -n "${TMP_DIR:-}" ] && [ -d "$TMP_DIR" ]; then
@@ -115,6 +117,8 @@ init_paths() {
     ETC_RATHOLE="$ROOT/etc/rathole"
     ETC_SINGBOX="$ROOT/etc/sing-box"
     SELF_INSTALL="$ROOT/bin/tunnel.sh"
+    IVPN_BIN="$ROOT/bin/ivpn"
+    IVPN_CMD="$ROOT/bin/ivpn.cmd"
     LOG_DIR="$ROOT/logs"
     RUN_DIR="$ROOT/run/wg"
   else
@@ -125,6 +129,8 @@ init_paths() {
     ETC_RATHOLE="/etc/rathole"
     ETC_SINGBOX="/etc/sing-box"
     SELF_INSTALL="/usr/local/sbin/tunnel"
+    IVPN_BIN="/usr/local/bin/ivpn"
+    IVPN_CMD=""
     LOG_DIR="/var/log/tunnel"
     RUN_DIR="/var/run/wg"
   fi
@@ -205,6 +211,55 @@ sha256_file() {
   else
     shasum -a 256 "$1" | awk '{print $1}'
   fi
+}
+
+auto_update_self() {
+  local url tmp remote_ver newtmp
+  [ "${TUNNEL_SKIP_UPDATE:-0}" = "1" ] && return 0
+  [ -n "${TMP_DIR:-}" ] || return 0
+  have curl || return 0
+  tmp="$TMP_DIR/update-tunnel.sh"
+  url="$TUNNEL_UPDATE_URL"
+  case "$url" in
+    file://*) ;;
+    *\?*) url="${url}&_=$(date +%s)" ;;
+    *) url="${url}?_=$(date +%s)" ;;
+  esac
+  info "检查脚本更新 (当前版本 ${TUNNEL_SCRIPT_VERSION}) ..."
+  if ! curl -fsSL --connect-timeout 10 --max-time 30 -o "$tmp" "$url" 2>/dev/null; then
+    rm -f "$tmp"
+    warn "检查更新超时(30秒)或失败，继续运行当前版本 ${TUNNEL_SCRIPT_VERSION}"
+    return 0
+  fi
+  remote_ver="$(sed -n 's/^TUNNEL_SCRIPT_VERSION="\([0-9][0-9]*\)".*/\1/p' "$tmp" 2>/dev/null | head -n 1)"
+  if ! printf '%s' "$remote_ver" | grep -Eq '^[0-9]+$'; then
+    warn "远端更新文件缺少版本标记，跳过更新"
+    rm -f "$tmp"
+    return 0
+  fi
+  if [ "$((10#$remote_ver))" -le "$((10#$TUNNEL_SCRIPT_VERSION))" ]; then
+    info "当前已是最新版本 (${TUNNEL_SCRIPT_VERSION})"
+    rm -f "$tmp"
+    return 0
+  fi
+  if ! bash -n "$tmp" >/dev/null 2>&1; then
+    warn "新版本脚本语法校验失败，跳过更新"
+    rm -f "$tmp"
+    return 0
+  fi
+  newtmp="$SCRIPT_PATH.update.$$"
+  if cp "$tmp" "$newtmp" && chmod 755 "$newtmp" && mv -f "$newtmp" "$SCRIPT_PATH"; then
+    chmod 755 "$SCRIPT_PATH" 2>/dev/null || true
+    rm -f "$tmp"
+    rm -rf "$TMP_DIR" 2>/dev/null || true
+    TMP_DIR=""
+    export TUNNEL_SKIP_UPDATE=1
+    info "脚本已自动更新: ${TUNNEL_SCRIPT_VERSION} -> ${remote_ver}，正在重新运行..."
+    exec bash "$SCRIPT_PATH" "$@"
+  fi
+  rm -f "$newtmp" "$tmp"
+  warn "写入新版本失败，继续使用当前版本 ${TUNNEL_SCRIPT_VERSION}"
+  return 0
 }
 
 rand_hex() {
@@ -1207,13 +1262,96 @@ regenerate_client_profile_configs() {
 # ---------------------------------------------------------------------------
 # Address boot helpers / service management
 # ---------------------------------------------------------------------------
+ensure_win_path_entry() {
+  local psf="$ROOT/bin/.add-path-$$.ps1" winbin
+  have powershell.exe || { warn "未找到 powershell.exe；请手动将 $BIN_DIR 加入 PATH 后重开终端使用 ivpn"; return 0; }
+  winbin="$(cygpath -w "$BIN_DIR")"
+  mkdir -p "$ROOT/bin" || return 1
+  cat > "$psf" <<EOF
+\$dir = '${winbin}'
+\$p = [Environment]::GetEnvironmentVariable('Path','Machine')
+if (\$null -eq \$p) { \$p = '' }
+\$parts = @(\$p -split ';' | Where-Object { \$_ -ne '' })
+if (\$parts -notcontains \$dir) {
+  \$new = if (\$p) { \$p.TrimEnd(';') + ';' + \$dir } else { \$dir }
+  [Environment]::SetEnvironmentVariable('Path', \$new, 'Machine')
+}
+EOF
+  MSYS_NO_PATHCONV=1 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$psf")" >/dev/null 2>&1 || warn "向系统 PATH 添加 $BIN_DIR 失败；请手动添加后重开终端使用 ivpn"
+  rm -f "$psf"
+  if [ "${WIN_IVPN_PATH_NOTED:-0}" != "1" ]; then
+    info "Windows: 已尝试将 $BIN_DIR 加入系统 PATH；如当前终端找不到 ivpn，请重新打开终端。"
+    WIN_IVPN_PATH_NOTED=1
+  fi
+}
+
+remove_win_path_entry() {
+  local psf="$ROOT/bin/.remove-path-$$.ps1" winbin
+  have powershell.exe || return 0
+  winbin="$(cygpath -w "$BIN_DIR")"
+  mkdir -p "$ROOT/bin" || return 0
+  cat > "$psf" <<EOF
+\$dir = '${winbin}'
+\$p = [Environment]::GetEnvironmentVariable('Path','Machine')
+if (\$p) {
+  \$parts = @(\$p -split ';' | Where-Object { \$_ -ne '' -and \$_ -ne \$dir })
+  [Environment]::SetEnvironmentVariable('Path', (\$parts -join ';'), 'Machine')
+}
+EOF
+  MSYS_NO_PATHCONV=1 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$psf")" >/dev/null 2>&1 || true
+  rm -f "$psf"
+}
+
 install_self_copy() {
-  [ "$OS_KIND" = "windows" ] && return 0
+  local marker="tunnel-ivpn-wrapper"
+  if [ "$OS_KIND" = "windows" ]; then
+    mkdir -p "$ROOT/bin" || die "无法创建 $ROOT/bin"
+    if [ "$SCRIPT_PATH" != "$SELF_INSTALL" ]; then
+      cp "$SCRIPT_PATH" "$SELF_INSTALL" || die "复制脚本到 $SELF_INSTALL 失败"
+    fi
+    chmod 755 "$SELF_INSTALL" 2>/dev/null || true
+    if [ -e "$IVPN_BIN" ] && ! grep -q "$marker" "$IVPN_BIN" 2>/dev/null; then
+      die "$IVPN_BIN 已存在且不是本脚本创建的命令；为避免覆盖已有命令，已停止"
+    fi
+    if [ -e "$IVPN_CMD" ] && ! grep -q "$marker" "$IVPN_CMD" 2>/dev/null; then
+      die "$IVPN_CMD 已存在且不是本脚本创建的命令；为避免覆盖已有命令，已停止"
+    fi
+    local bash_posix bash_win self_win
+    bash_posix="$(command -v bash 2>/dev/null || true)"
+    [ -n "$bash_posix" ] || die "无法定位 bash，不能创建 ivpn 命令"
+    bash_win="$(cygpath -w "$bash_posix")"
+    self_win="$(cygpath -w "$SELF_INSTALL")"
+    {
+      printf '#!/usr/bin/env bash\n'
+      printf '# %s\n' "$marker"
+      printf 'exec "%s" "$@"\n' "$SELF_INSTALL"
+    } > "$IVPN_BIN"
+    {
+      printf '@echo off\r\n'
+      printf 'rem %s\r\n' "$marker"
+      printf '"%s" "%s" %%*\r\n' "$bash_win" "$self_win"
+    } > "$IVPN_CMD"
+    chmod 755 "$IVPN_BIN" "$IVPN_CMD" 2>/dev/null || true
+    ensure_win_path_entry
+    return 0
+  fi
   if [ "$SCRIPT_PATH" != "$SELF_INSTALL" ]; then
     mkdir -p "$(dirname "$SELF_INSTALL")" || die "无法创建 $(dirname "$SELF_INSTALL")"
     cp "$SCRIPT_PATH" "$SELF_INSTALL" || die "复制脚本到 $SELF_INSTALL 失败"
-    chmod 755 "$SELF_INSTALL"
   fi
+  chmod 755 "$SELF_INSTALL"
+  if [ -e "$IVPN_BIN" ] && ! grep -q "$marker" "$IVPN_BIN" 2>/dev/null; then
+    die "$IVPN_BIN 已存在且不是本脚本创建的命令；为避免覆盖已有命令，已停止"
+  fi
+  mkdir -p "$(dirname "$IVPN_BIN")" || die "无法创建 $(dirname "$IVPN_BIN")"
+  local tmpc="$IVPN_BIN.tmp.$$"
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf '# %s\n' "$marker"
+    printf 'exec "%s" "$@"\n' "$SELF_INSTALL"
+  } > "$tmpc" || die "写入 $IVPN_BIN 失败"
+  chmod 755 "$tmpc"
+  mv -f "$tmpc" "$IVPN_BIN" || die "安装 $IVPN_BIN 失败"
 }
 
 address_apply_all_profiles() {
@@ -1848,7 +1986,7 @@ check_existing_conflicts() {
   local role="$1" p existing=""
   check_root_dir_empty_or_absent
   for p in \
-    "$STATE_FILE" \
+    "$STATE_FILE" "$IVPN_BIN" \
     "$BIN_DIR/xray$EXE_SUFFIX" "$BIN_DIR/rathole$EXE_SUFFIX" "$BIN_DIR/sing-box$EXE_SUFFIX" \
     "$ETC_XRAY/config.json" "$ETC_RATHOLE/server.toml" "$ETC_RATHOLE/client.toml" "$ETC_SINGBOX/config.json" \
     "$SELF_INSTALL"; do
@@ -2537,10 +2675,12 @@ uninstall_server() {
     windows)
       win_stop_server_services
       win_delete_task "Tunnel-SingBox"; win_delete_task "Tunnel-Xray"; win_delete_task "Tunnel-Rathole"; win_delete_task "Tunnel-Address"
+      remove_win_path_entry
       ;;
   esac
   rm -f "$ETC_XRAY/config.json" "$ETC_RATHOLE/server.toml" "$ETC_RATHOLE/client.toml" "$ETC_SINGBOX/config.json" 2>/dev/null || true
   rm -f "$BIN_DIR/xray$EXE_SUFFIX" "$BIN_DIR/rathole$EXE_SUFFIX" "$BIN_DIR/sing-box$EXE_SUFFIX" 2>/dev/null || true
+  rm -f "$IVPN_BIN" "$IVPN_CMD" 2>/dev/null || true
   [ "$OS_KIND" != "windows" ] && rm -f "$SELF_INSTALL" 2>/dev/null || true
   if [ "$OS_KIND" != "windows" ]; then
     rmdir "$ETC_XRAY" "$ETC_RATHOLE" "$ETC_SINGBOX" 2>/dev/null || true
@@ -2571,11 +2711,13 @@ uninstall_client() {
       ;;
     windows)
       win_delete_task "Tunnel-Address"
+      remove_win_path_entry
       ;;
   esac
   rm -rf "$ETC_XRAY/clients" "$ETC_RATHOLE/clients" 2>/dev/null || true
   rm -f "$ETC_XRAY/config.json" "$ETC_RATHOLE/client.toml" "$ETC_RATHOLE/server.toml" "$ETC_SINGBOX/config.json" 2>/dev/null || true
   rm -f "$BIN_DIR/xray$EXE_SUFFIX" "$BIN_DIR/rathole$EXE_SUFFIX" 2>/dev/null || true
+  rm -f "$IVPN_BIN" "$IVPN_CMD" 2>/dev/null || true
   [ "$OS_KIND" != "windows" ] && rm -f "$SELF_INSTALL" 2>/dev/null || true
   if [ "$OS_KIND" != "windows" ]; then
     rmdir "$ETC_XRAY" "$ETC_RATHOLE" "$ETC_SINGBOX" 2>/dev/null || true
@@ -2639,6 +2781,8 @@ Tunnel 单文件部署/维护脚本
   - 客户端为多服务器多活模式：粘贴注册令牌添加服务器；每增加一个服务器使用独立的本地端口
     (SOCKS 1080+序号、rathole-in 17000+序号)，已有服务器连接不需要重启
   - 已安装：自动识别服务端/客户端并进入维护模式，可修改常用参数、增删服务器、重启服务
+  - 每次运行自动检查 GitHub 更新（30 秒超时；超时/失败则继续当前版本；有新版自动更新后重新运行）
+  - 部署后安装系统命令 ivpn；终端直接输入 ivpn 即可启动本脚本（Windows 需重开终端）
   - 服务端和客户端维护菜单均支持一键卸载（需输入 UNINSTALL 确认）
   - 菜单/提示中按 Ctrl+C 可立即退出脚本
   - 安装后注册系统服务/Task，重启服务器后自动上线（Linux systemd / macOS launchd / Windows Task Scheduler）
@@ -2648,6 +2792,7 @@ Tunnel 单文件部署/维护脚本
   - 需要现有防火墙已放行服务端 TCP 端口；脚本遇到端口/文件冲突会停止
   - 需要系统已有 curl/openssl/tar/unzip(或 Windows PowerShell)/root(管理员)
   - 可通过 TUNNEL_ASSET_DIR=/path/to/assets 使用预先下载的锁定版本资产
+  - 临时跳过自动更新：TUNNEL_SKIP_UPDATE=1
   - Windows 要求 Git Bash/MSYS2；WSL 按 Linux 处理（需 systemd）
 EOF
 }
@@ -2668,10 +2813,12 @@ main() {
   need_root "$@"
   check_dependencies
   TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/tunnel.XXXXXX")" || die "无法创建临时目录"
-  info "检测到系统: $OS_DESC / ${ARCH}；安装目录: $ROOT"
+  auto_update_self "$@"
+  info "检测到系统: ${OS_DESC} / ${ARCH}；安装目录: ${ROOT}"
 
   if state_exists; then
     load_state
+    install_self_copy
     info "检测到已安装隧道，角色: ${TUN_ROLE}。进入维护模式..."
     if [ "$TUN_ROLE" = "server" ]; then
       maintenance_server
