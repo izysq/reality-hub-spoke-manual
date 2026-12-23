@@ -192,6 +192,13 @@ check_dependencies() {
   fi
 }
 
+require_mac_rosetta_for_arm64() {
+  [ "$OS_KIND" = "macos" ] && [ "$ARCH" = "arm64" ] || return 0
+  if ! /usr/bin/arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
+    die "macOS arm64 上 rathole v0.5.0 官方仅提供 x86_64 包，需要 Rosetta 2。请先人工确认安装：softwareupdate --install-rosetta --agree-to-license；本次未安装任何二进制。"
+  fi
+}
+
 sha256_file() {
   if have sha256sum; then
     sha256sum "$1" | awk '{print $1}'
@@ -1922,6 +1929,7 @@ deploy_server() {
   info ""
   info "=== 部署服务端 (hub) ==="
   check_existing_conflicts server
+  require_mac_rosetta_for_arm64
 
   prompt "隧道监听 TCP 端口 (默认 8443，可自定义；不能是 1080/7000/10085/17000/20000-20253)" "8443"
   tport="$REPLY"
@@ -1960,11 +1968,6 @@ deploy_server() {
   install_component xray
   install_component rathole
   install_component sing-box
-  if [ "$OS_KIND" = "macos" ] && [ "$ARCH" = "arm64" ]; then
-    if ! /usr/bin/arch -x86_64 "$BIN_DIR/rathole" --version >/dev/null 2>&1; then
-      die "macOS arm64 上 rathole 需要 Rosetta 2 (x86_64)；请人工确认安装 Rosetta 后重试"
-    fi
-  fi
   generate_reality_keys
   TUN_SHORT_ID="$(rand_hex 8)"
   TUN_SPIDER_X="/"
@@ -1998,6 +2001,7 @@ deploy_client() {
   info ""
   info "=== 部署客户端 (node) — 多服务器多活模式 ==="
   check_existing_conflicts client
+  require_mac_rosetta_for_arm64
   prompt "粘贴服务端生成的客户端注册令牌 (一行 base64)" ""
   token="$REPLY"
   [ -n "$token" ] || die "注册令牌不能为空"
@@ -2029,11 +2033,6 @@ deploy_client() {
   info "检查并下载/校验锁定版本二进制..."
   install_component xray
   install_component rathole
-  if [ "$OS_KIND" = "macos" ] && [ "$ARCH" = "arm64" ]; then
-    if ! /usr/bin/arch -x86_64 "$BIN_DIR/rathole" --version >/dev/null 2>&1; then
-      die "macOS arm64 上 rathole 需要 Rosetta 2 (x86_64)；请人工确认安装 Rosetta 后重试"
-    fi
-  fi
 
   install_services_common_dirs
   mkdir -p "$PROFILES_DIR" "$ETC_XRAY/clients" "$ETC_RATHOLE/clients" || die "无法创建配置目录"
