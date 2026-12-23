@@ -18,6 +18,18 @@
 set -u
 
 SCRIPT_PATH="$(cd "$(dirname "$0")" 2>/dev/null && pwd)/$(basename "$0")"
+TMP_DIR=""
+cleanup_tmp() {
+  if [ -n "${TMP_DIR:-}" ] && [ -d "$TMP_DIR" ]; then
+    rm -rf "$TMP_DIR" 2>/dev/null || true
+  fi
+}
+on_interrupt() {
+  printf '\n已取消，退出脚本。\n' >&2
+  cleanup_tmp
+  trap - EXIT INT TERM
+  exit 130
+}
 
 # ---------------------------------------------------------------------------
 # Basic output / prompts
@@ -119,6 +131,7 @@ init_paths() {
   STATE_DIR="$ROOT"
   STATE_FILE="$ROOT/state.conf"
   CLIENTS_DIR="$ROOT/clients"
+  PROFILES_DIR="$ROOT/profiles"
   BACKUP_DIR="$ROOT/backups"
   WG_BIN="$BIN_DIR/wg"
   WG_LIB_DIR="/usr/local/lib/wg"
@@ -355,7 +368,7 @@ address_add_ip() {
       fi
       ;;
     windows)
-      write_win_address_cmd "$vip"
+      write_win_address_cmd
       MSYS_NO_PATHCONV=1 netsh interface ipv4 add address name="Loopback Pseudo-Interface 1" address="$vip" mask="255.255.255.255" >/dev/null 2>&1 || warn "Windows 添加回环 VIP $vip 返回失败；请检查 Loopback Pseudo-Interface 1 是否支持该地址"
       ;;
   esac
@@ -582,6 +595,180 @@ EOF
   valid_secret "$E_SOCKS_USER" 1 64 || return 1
   valid_secret "$E_SOCKS_PASS" 12 256 || return 1
   return 0
+}
+
+# ---------------------------------------------------------------------------
+# Client profiles (multi-server, multi-active)
+# ---------------------------------------------------------------------------
+profile_ids() {
+  local f id
+  for f in "$PROFILES_DIR"/*.conf; do
+    [ -f "$f" ] || continue
+    id="$(basename "$f" .conf)"
+    printf '%s\n' "$id"
+  done | sort
+}
+
+profile_count() {
+  local n
+  n="$(profile_ids | wc -l | tr -d ' ')"
+  printf '%s\n' "$n"
+}
+
+profile_exists() {
+  [ -n "$1" ] && [ -f "$PROFILES_DIR/$1.conf" ]
+}
+
+profile_load() {
+  local id="$1" file="$PROFILES_DIR/$1.conf"
+  [ -f "$file" ] || return 1
+  P_ID=""; P_NAME=""; P_VIP=""; P_NET=""; P_SERVER_ADDR=""; P_PORT=""
+  P_SNI=""; P_REALITY_PUBLIC=""; P_SHORT_ID=""; P_SPIDER_X=""
+  P_UUID=""; P_RATHOLE_TOKEN=""; P_SOCKS_USER=""; P_SOCKS_PASS=""; P_INDEX=""
+  # shellcheck disable=SC1090
+  . "$file"
+  [ "${P_ID:-}" = "$id" ] || return 1
+  P_INDEX="$((10#$P_INDEX))"
+  return 0
+}
+
+profile_save_current() {
+  local id="$P_ID" cf
+  name_ok "$id" || die "非法本机配置名称: $id"
+  cf="$PROFILES_DIR/$id.conf"
+  mkdir -p "$PROFILES_DIR" || die "无法创建 $PROFILES_DIR"
+  chmod 700 "$PROFILES_DIR" 2>/dev/null || true
+  (
+    umask 077
+    {
+      printf 'P_ID=%s\n' "$P_ID"
+      printf 'P_INDEX=%s\n' "$P_INDEX"
+      printf 'P_NAME=%s\n' "$P_NAME"
+      printf 'P_VIP=%s\n' "$P_VIP"
+      printf 'P_NET=%s\n' "$P_NET"
+      printf 'P_SERVER_ADDR=%s\n' "$P_SERVER_ADDR"
+      printf 'P_PORT=%s\n' "$P_PORT"
+      printf 'P_SNI=%s\n' "$P_SNI"
+      printf 'P_REALITY_PUBLIC=%s\n' "$P_REALITY_PUBLIC"
+      printf 'P_SHORT_ID=%s\n' "$P_SHORT_ID"
+      printf 'P_SPIDER_X=%s\n' "$P_SPIDER_X"
+      printf 'P_UUID=%s\n' "$P_UUID"
+      printf 'P_RATHOLE_TOKEN=%s\n' "$P_RATHOLE_TOKEN"
+      printf 'P_SOCKS_USER=%s\n' "$P_SOCKS_USER"
+      printf 'P_SOCKS_PASS=%s\n' "$P_SOCKS_PASS"
+    } > "$cf"
+  )
+  chmod 600 "$cf"
+}
+
+save_client_state_v2() {
+  mkdir -p "$STATE_DIR" || die "无法创建 $STATE_DIR"
+  chmod 700 "$STATE_DIR" 2>/dev/null || true
+  local tmp="$STATE_FILE.tmp.$$"
+  (
+    umask 077
+    {
+      printf 'TUN_VERSION=2\n'
+      printf 'TUN_ROLE=client\n'
+    } > "$tmp"
+  )
+  chmod 600 "$tmp"
+  mv "$tmp" "$STATE_FILE" || die "写入状态文件失败: $STATE_FILE"
+}
+
+profile_index_used() {
+  local want="$((10#$1))" exclude="${2:-}" id
+  for id in $(profile_ids); do
+    [ -n "$exclude" ] && [ "$id" = "$exclude" ] && continue
+    ( profile_load "$id" || exit 1; [ "$P_INDEX" -eq "$want" ] ) && return 0
+  done
+  return 1
+}
+
+next_profile_index() {
+  local i
+  for i in {0..31}; do
+    if ! profile_index_used "$i"; then printf '%s\n' "$i"; return 0; fi
+  done
+  return 1
+}
+
+profile_vip_used() {
+  local vip="$1" exclude="${2:-}" id
+  for id in $(profile_ids); do
+    [ -n "$exclude" ] && [ "$id" = "$exclude" ] && continue
+    ( profile_load "$id" || exit 1; [ "$P_VIP" = "$vip" ] ) && return 0
+  done
+  return 1
+}
+
+profile_net_used() {
+  local net="$1" exclude="${2:-}" id
+  for id in $(profile_ids); do
+    [ -n "$exclude" ] && [ "$id" = "$exclude" ] && continue
+    ( profile_load "$id" || exit 1; [ "$P_NET" = "$net" ] ) && return 0
+  done
+  return 1
+}
+
+client_profile_rows() {
+  local id
+  for id in $(profile_ids); do
+    (
+      profile_load "$id" || exit 1
+      printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$P_ID" "$P_NAME" "$P_VIP" "$P_SERVER_ADDR" "$P_PORT" "$P_INDEX"
+    )
+  done | sort -t "$(printf '\t')" -k6,6n
+}
+
+client_profile_vips() {
+  local id
+  for id in $(profile_ids); do
+    ( profile_load "$id" || exit 1; printf '%s\n' "$P_VIP" )
+  done | sort -u
+}
+
+set_profile_from_enroll() {
+  # set_profile_from_enroll <local-profile-id> <index> <server-addr> <server-port>
+  P_ID="$1"
+  P_INDEX="$((10#$2))"
+  P_NAME="$E_NAME"
+  P_NET="$E_NET"
+  P_VIP="$E_VIP"
+  P_SERVER_ADDR="$3"
+  P_PORT="$4"
+  P_SNI="$E_SNI"
+  P_REALITY_PUBLIC="$E_REALITY_PUBLIC"
+  P_SHORT_ID="$E_SHORT_ID"
+  P_SPIDER_X="$E_SPIDER_X"
+  P_UUID="$E_UUID"
+  P_RATHOLE_TOKEN="$E_RATHOLE_TOKEN"
+  P_SOCKS_USER="$E_SOCKS_USER"
+  P_SOCKS_PASS="$E_SOCKS_PASS"
+  profile_save_current
+}
+
+preflight_client_profile() {
+  # preflight_client_profile <vip> <net> <index>
+  local vip="$1" net="$2" idx="$3" sp rp
+  sp=$((1080 + 10#$idx))
+  rp=$((17000 + 10#$idx))
+  if port_in_use "$sp"; then die "本地端口 $sp 已被占用；为不影响已有业务已停止"; fi
+  if port_in_use "$rp"; then die "本地端口 $rp 已被占用；为不影响已有业务已停止"; fi
+  if net_route_conflict "$net" && ! profile_net_used "$net"; then
+    die "虚拟网段 ${net}.0/24 已存在于本机路由；请人工确认或让服务端使用其他网段"
+  fi
+  if address_present "$vip" && ! profile_vip_used "$vip"; then
+    die "回环地址 $vip 已存在且不属于本脚本客户端配置；请人工确认"
+  fi
+}
+
+print_profile_brief() {
+  local id="$1"
+  profile_load "$id" || return 1
+  printf '  %-14s 名称=%-12s VIP=%-12s 服务端=%s:%s 本地端口=%s/%s\n' \
+    "$P_ID" "$P_NAME" "$P_VIP" "$P_SERVER_ADDR" "$P_PORT" \
+    "$((1080 + P_INDEX))" "$((17000 + P_INDEX))"
 }
 
 # ---------------------------------------------------------------------------
@@ -837,8 +1024,12 @@ ${tun_fields}
 EOF
 }
 
-generate_client_configs_to() {
-  local dir="$1" key="node_${TUN_NAME//-/_}"
+generate_client_profile_configs_to() {
+  local dir="$1" id="$2" key socks_port rathole_port
+  profile_load "$id" || die "客户端配置不存在: $id"
+  key="node_${P_NAME//-/_}"
+  socks_port=$((1080 + P_INDEX))
+  rathole_port=$((17000 + P_INDEX))
   mkdir -p "$dir" || die "无法创建临时目录 $dir"
   cat > "$dir/xray-config.json" <<EOF
 {
@@ -848,7 +1039,7 @@ generate_client_configs_to() {
     {
       "tag": "rathole-in",
       "listen": "127.0.0.1",
-      "port": 17000,
+      "port": $rathole_port,
       "protocol": "dokodemo-door",
       "settings": {
         "address": "127.0.0.1",
@@ -860,12 +1051,12 @@ generate_client_configs_to() {
     {
       "tag": "socks-in",
       "listen": "127.0.0.1",
-      "port": 1080,
+      "port": $socks_port,
       "protocol": "socks",
       "settings": {
         "auth": "password",
         "accounts": [
-          {"user": "${TUN_SOCKS_USER}", "pass": "${TUN_SOCKS_PASS}"}
+          {"user": "${P_SOCKS_USER}", "pass": "${P_SOCKS_PASS}"}
         ],
         "udp": false
       }
@@ -876,9 +1067,9 @@ generate_client_configs_to() {
       "tag": "vless-out",
       "protocol": "vless",
       "settings": {
-        "address": "${TUN_SERVER_ADDR}",
-        "port": $TUN_PORT,
-        "id": "${TUN_UUID}",
+        "address": "${P_SERVER_ADDR}",
+        "port": $P_PORT,
+        "id": "${P_UUID}",
         "encryption": "none",
         "flow": "xtls-rprx-vision",
         "level": 0
@@ -887,11 +1078,11 @@ generate_client_configs_to() {
         "network": "raw",
         "security": "reality",
         "realitySettings": {
-          "serverName": "${TUN_SNI}",
+          "serverName": "${P_SNI}",
           "fingerprint": "chrome",
-          "password": "${TUN_REALITY_PUBLIC}",
-          "shortId": "${TUN_SHORT_ID}",
-          "spiderX": "${TUN_SPIDER_X}"
+          "password": "${P_REALITY_PUBLIC}",
+          "shortId": "${P_SHORT_ID}",
+          "spiderX": "${P_SPIDER_X}"
         }
       }
     },
@@ -902,7 +1093,7 @@ generate_client_configs_to() {
     "domainStrategy": "AsIs",
     "rules": [
       {"type": "field", "inboundTag": ["rathole-in"], "outboundTag": "vless-out"},
-      {"type": "field", "inboundTag": ["socks-in"], "ip": ["${TUN_VIP}/32"], "outboundTag": "direct"},
+      {"type": "field", "inboundTag": ["socks-in"], "ip": ["${P_VIP}/32"], "outboundTag": "direct"},
       {"type": "field", "inboundTag": ["socks-in"], "outboundTag": "block"}
     ]
   }
@@ -910,7 +1101,7 @@ generate_client_configs_to() {
 EOF
   cat > "$dir/rathole-client.toml" <<EOF
 [client]
-remote_addr = "127.0.0.1:17000"
+remote_addr = "127.0.0.1:$rathole_port"
 heartbeat_timeout = 40
 retry_interval = 1
 
@@ -923,8 +1114,8 @@ keepalive_secs = 20
 keepalive_interval = 8
 
 [client.services.${key}]
-local_addr = "127.0.0.1:1080"
-token = "${TUN_RATHOLE_TOKEN}"
+local_addr = "127.0.0.1:$socks_port"
+token = "${P_RATHOLE_TOKEN}"
 nodelay = false
 EOF
 }
@@ -946,18 +1137,23 @@ validate_configs_to() {
 
 apply_configs_to() {
   local dir="$1" role="$2"
-  mkdir -p "$ETC_XRAY" "$ETC_RATHOLE" || die "无法创建配置目录"
+  [ "$role" = "server" ] || die "内部错误: apply_configs_to 只用于服务端"
+  mkdir -p "$ETC_XRAY" "$ETC_RATHOLE" "$ETC_SINGBOX" || die "无法创建配置目录"
   cp "$dir/xray-config.json" "$ETC_XRAY/config.json" || die "写入 Xray 配置失败"
-  chmod 600 "$ETC_XRAY/config.json" 2>/dev/null || true
-  if [ "$role" = "server" ]; then
-    mkdir -p "$ETC_SINGBOX" || die "无法创建 $ETC_SINGBOX"
-    cp "$dir/rathole-server.toml" "$ETC_RATHOLE/server.toml" || die "写入 rathole 服务端配置失败"
-    cp "$dir/sing-box-config.json" "$ETC_SINGBOX/config.json" || die "写入 sing-box 配置失败"
-    chmod 600 "$ETC_RATHOLE/server.toml" "$ETC_SINGBOX/config.json" 2>/dev/null || true
-  else
-    cp "$dir/rathole-client.toml" "$ETC_RATHOLE/client.toml" || die "写入 rathole 客户端配置失败"
-    chmod 600 "$ETC_RATHOLE/client.toml" 2>/dev/null || true
-  fi
+  cp "$dir/rathole-server.toml" "$ETC_RATHOLE/server.toml" || die "写入 rathole 服务端配置失败"
+  cp "$dir/sing-box-config.json" "$ETC_SINGBOX/config.json" || die "写入 sing-box 配置失败"
+  chmod 600 "$ETC_XRAY/config.json" "$ETC_RATHOLE/server.toml" "$ETC_SINGBOX/config.json" 2>/dev/null || true
+}
+
+apply_client_profile_configs_to() {
+  local dir="$1" id="$2" xdir rdir
+  xdir="$ETC_XRAY/clients/$id"
+  rdir="$ETC_RATHOLE/clients/$id"
+  mkdir -p "$xdir" "$rdir" || die "无法创建客户端配置目录"
+  chmod 700 "$ETC_XRAY/clients" "$ETC_RATHOLE/clients" "$xdir" "$rdir" 2>/dev/null || true
+  cp "$dir/xray-config.json" "$xdir/config.json" || die "写入 Xray 配置失败"
+  cp "$dir/rathole-client.toml" "$rdir/client.toml" || die "写入 rathole 客户端配置失败"
+  chmod 600 "$xdir/config.json" "$rdir/client.toml" 2>/dev/null || true
 }
 
 backup_configs() {
@@ -966,11 +1162,18 @@ backup_configs() {
   dir="$BACKUP_DIR/$ts"
   mkdir -p "$dir" || return 1
   chmod 700 "$BACKUP_DIR" "$dir" 2>/dev/null || true
-  for f in "$ETC_XRAY/config.json" "$ETC_RATHOLE/server.toml" "$ETC_RATHOLE/client.toml" "$ETC_SINGBOX/config.json" "$STATE_FILE"; do
-    [ -f "$f" ] || continue
-    name="$(printf '%s' "$f" | tr '/' '_')"
-    cp "$f" "$dir/$name" 2>/dev/null || true
-  done
+  if [ "${TUN_ROLE:-}" = "client" ]; then
+    [ -d "$PROFILES_DIR" ] && cp -a "$PROFILES_DIR" "$dir/profiles" 2>/dev/null || true
+    [ -d "$ETC_XRAY/clients" ] && cp -a "$ETC_XRAY/clients" "$dir/xray-clients" 2>/dev/null || true
+    [ -d "$ETC_RATHOLE/clients" ] && cp -a "$ETC_RATHOLE/clients" "$dir/rathole-clients" 2>/dev/null || true
+    [ -f "$STATE_FILE" ] && cp "$STATE_FILE" "$dir/state.conf" 2>/dev/null || true
+  else
+    for f in "$ETC_XRAY/config.json" "$ETC_RATHOLE/server.toml" "$ETC_SINGBOX/config.json" "$STATE_FILE"; do
+      [ -f "$f" ] || continue
+      name="$(printf '%s' "$f" | tr '/' '_')"
+      cp "$f" "$dir/$name" 2>/dev/null || true
+    done
+  fi
   printf '%s\n' "$dir"
 }
 
@@ -985,12 +1188,12 @@ regenerate_server_and_restart() {
   restart_server_services
 }
 
-regenerate_client_configs() {
-  local tmp
+regenerate_client_profile_configs() {
+  local id="$1" tmp
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/tunnel-cfg.XXXXXX")" || die "mktemp 失败"
-  generate_client_configs_to "$tmp"
+  generate_client_profile_configs_to "$tmp" "$id"
   validate_configs_to "$tmp" client
-  apply_configs_to "$tmp" client
+  apply_client_profile_configs_to "$tmp" "$id"
   rm -rf "$tmp"
 }
 
@@ -1006,22 +1209,50 @@ install_self_copy() {
   fi
 }
 
+address_apply_all_profiles() {
+  local vip vips
+  vips="$(client_profile_vips | tr '\n' ' ')"
+  [ -n "$vips" ] || return 0
+  case "$OS_KIND" in
+    linux)
+      for vip in $vips; do
+        ip addr replace "$vip/32" dev lo || die "添加回环 VIP $vip 失败"
+      done
+      ;;
+    macos)
+      for vip in $vips; do address_add_ip "$vip"; done
+      ;;
+    windows)
+      write_win_address_cmd
+      for vip in $vips; do
+        MSYS_NO_PATHCONV=1 netsh interface ipv4 add address name="Loopback Pseudo-Interface 1" address="$vip" mask="255.255.255.255" >/dev/null 2>&1 || true
+      done
+      ;;
+  esac
+}
+
 boot_address_up() {
   load_state || return 0
   [ "${TUN_ROLE:-}" = "client" ] || return 0
-  address_add_ip "$TUN_VIP"
+  address_apply_all_profiles
 }
 
 boot_address_down() {
+  local vip
   load_state || return 0
   [ "${TUN_ROLE:-}" = "client" ] || return 0
-  address_remove_ip "$TUN_VIP"
+  for vip in $(client_profile_vips); do
+    address_remove_ip "$vip"
+  done
 }
 
 write_win_address_cmd() {
-  local vip="$1" f="$ROOT/bin/tunnel-address.cmd"
-  mkdir -p "$ROOT/bin"
-  printf '@echo off\r\nnetsh interface ipv4 add address name="Loopback Pseudo-Interface 1" address=%s mask=255.255.255.255 >nul 2>&1\r\n' "$vip" > "$f"
+  local f="$ROOT/bin/tunnel-address.cmd" vip
+  mkdir -p "$ROOT/bin" || return 1
+  printf '@echo off\r\n' > "$f"
+  for vip in $(client_profile_vips); do
+    printf 'netsh interface ipv4 add address name="Loopback Pseudo-Interface 1" address=%s mask=255.255.255.255 >nul 2>&1\r\n' "$vip" >> "$f"
+  done
 }
 
 # ---- Linux systemd ----
@@ -1081,13 +1312,13 @@ EOF
   systemctl enable rathole-server.service xray.service sing-box.service >/dev/null 2>&1 || die "systemctl enable 服务端失败"
 }
 
-linux_write_client_units() {
+linux_write_client_base_units() {
   mkdir -p "$LINUX_SYSTEMD_DIR" || die "无法创建 $LINUX_SYSTEMD_DIR"
   cat > "$LINUX_SYSTEMD_DIR/tunnel-address.service" <<EOF
 [Unit]
-Description=Tunnel client virtual IP on loopback
+Description=Tunnel client virtual IPs on loopback
 After=local-fs.target
-Before=network-online.target xray.service rathole-client.service
+Before=network-online.target xray-client@.service rathole-client@.service
 
 [Service]
 Type=oneshot
@@ -1098,17 +1329,17 @@ RemainAfterExit=yes
 [Install]
 WantedBy=multi-user.target
 EOF
-  cat > "$LINUX_SYSTEMD_DIR/xray.service" <<EOF
+  cat > "$LINUX_SYSTEMD_DIR/xray-client@.service" <<EOF
 [Unit]
-Description=Tunnel Xray client
+Description=Tunnel Xray client %i
 After=network-online.target tunnel-address.service
 Wants=network-online.target
 Requires=tunnel-address.service
 
 [Service]
 Type=simple
-ExecStartPre=$BIN_DIR/xray run -test -config $ETC_XRAY/config.json
-ExecStart=$BIN_DIR/xray run -config $ETC_XRAY/config.json
+ExecStartPre=$BIN_DIR/xray run -test -config $ETC_XRAY/clients/%i/config.json
+ExecStart=$BIN_DIR/xray run -config $ETC_XRAY/clients/%i/config.json
 Restart=always
 RestartSec=3
 LimitNOFILE=1048576
@@ -1116,16 +1347,16 @@ LimitNOFILE=1048576
 [Install]
 WantedBy=multi-user.target
 EOF
-  cat > "$LINUX_SYSTEMD_DIR/rathole-client.service" <<EOF
+  cat > "$LINUX_SYSTEMD_DIR/rathole-client@.service" <<EOF
 [Unit]
-Description=Tunnel rathole client
-After=network-online.target xray.service tunnel-address.service
+Description=Tunnel rathole client %i
+After=network-online.target xray-client@%i.service tunnel-address.service
 Wants=network-online.target
-Requires=xray.service
+Requires=xray-client@%i.service
 
 [Service]
 Type=simple
-ExecStart=$BIN_DIR/rathole $ETC_RATHOLE/client.toml
+ExecStart=$BIN_DIR/rathole $ETC_RATHOLE/clients/%i/client.toml
 Restart=always
 RestartSec=3
 LimitNOFILE=1048576
@@ -1134,7 +1365,40 @@ LimitNOFILE=1048576
 WantedBy=multi-user.target
 EOF
   systemctl daemon-reload >/dev/null 2>&1 || die "systemctl daemon-reload 失败"
-  systemctl enable tunnel-address.service xray.service rathole-client.service >/dev/null 2>&1 || die "systemctl enable 客户端失败"
+  systemctl enable tunnel-address.service >/dev/null 2>&1 || die "systemctl enable tunnel-address.service 失败"
+}
+
+linux_write_client_profile_services() {
+  local id="$1"
+  systemctl daemon-reload >/dev/null 2>&1 || return 1
+  systemctl enable "xray-client@$id.service" "rathole-client@$id.service" >/dev/null 2>&1
+}
+
+linux_start_client_profile_services() {
+  local id="$1"
+  systemctl start tunnel-address.service || return 1
+  systemctl start "xray-client@$id.service" || return 1
+  sleep 1
+  systemctl start "rathole-client@$id.service" || return 1
+}
+
+linux_stop_client_profile_services() {
+  local id="$1"
+  systemctl stop "rathole-client@$id.service" "xray-client@$id.service" >/dev/null 2>&1 || true
+}
+
+linux_restart_client_profile_services() {
+  local id="$1"
+  linux_stop_client_profile_services "$id"
+  sleep 1
+  systemctl start "xray-client@$id.service" || return 1
+  sleep 1
+  systemctl start "rathole-client@$id.service" || return 1
+}
+
+linux_disable_client_profile_services() {
+  local id="$1"
+  systemctl disable --now "rathole-client@$id.service" "xray-client@$id.service" >/dev/null 2>&1 || true
 }
 
 linux_start_server_services() {
@@ -1145,14 +1409,23 @@ linux_start_server_services() {
   systemctl start sing-box.service || return 1
 }
 linux_start_client_services() {
+  local id
   systemctl start tunnel-address.service || return 1
+  for id in $(profile_ids); do
+    systemctl start "xray-client@$id.service" || return 1
+  done
   sleep 1
-  systemctl start xray.service || return 1
-  sleep 1
-  systemctl start rathole-client.service || return 1
+  for id in $(profile_ids); do
+    systemctl start "rathole-client@$id.service" || return 1
+  done
 }
 linux_stop_server_services() { systemctl stop sing-box.service xray.service rathole-server.service >/dev/null 2>&1 || true; }
-linux_stop_client_services() { systemctl stop rathole-client.service xray.service >/dev/null 2>&1 || true; }
+linux_stop_client_services() {
+  local id
+  for id in $(profile_ids); do
+    systemctl stop "rathole-client@$id.service" "xray-client@$id.service" >/dev/null 2>&1 || true
+  done
+}
 linux_restart_server_services() { linux_stop_server_services; sleep 1; linux_start_server_services; }
 linux_restart_client_services() { linux_stop_client_services; sleep 1; linux_start_client_services; }
 
@@ -1204,13 +1477,17 @@ mac_write_server_plists() {
   mac_write_daemon_plist xray "$BIN_DIR/xray" run -config "$ETC_XRAY/config.json"
   mac_write_daemon_plist singbox "$BIN_DIR/sing-box" run -c "$ETC_SINGBOX/config.json"
 }
-mac_write_client_plists() {
+mac_write_client_base_plists() {
   mac_write_oneshot_plist address "$SELF_INSTALL" _boot-address-up
-  mac_write_daemon_plist xray "$BIN_DIR/xray" run -config "$ETC_XRAY/config.json"
+}
+
+mac_write_client_profile_plists() {
+  local id="$1" args
+  mac_write_daemon_plist "xray.$id" "$BIN_DIR/xray" run -config "$ETC_XRAY/clients/$id/config.json"
   if [ "$ARCH" = "arm64" ]; then
-    mac_write_daemon_plist rathole /usr/bin/arch -x86_64 "$BIN_DIR/rathole" "$ETC_RATHOLE/client.toml"
+    mac_write_daemon_plist "rathole.$id" /usr/bin/arch -x86_64 "$BIN_DIR/rathole" "$ETC_RATHOLE/clients/$id/client.toml"
   else
-    mac_write_daemon_plist rathole "$BIN_DIR/rathole" "$ETC_RATHOLE/client.toml"
+    mac_write_daemon_plist "rathole.$id" "$BIN_DIR/rathole" "$ETC_RATHOLE/clients/$id/client.toml"
   fi
 }
 
@@ -1239,14 +1516,53 @@ mac_start_server_services() {
   mac_load_label singbox || return 1
 }
 mac_start_client_services() {
+  local id
   mac_load_label address || true
   sleep 1
-  mac_load_label xray || return 1
+  for id in $(profile_ids); do
+    mac_load_label "xray.$id" || return 1
+  done
   sleep 1
-  mac_load_label rathole || return 1
+  for id in $(profile_ids); do
+    mac_load_label "rathole.$id" || return 1
+  done
+}
+mac_start_client_profile_services() {
+  local id="$1"
+  mac_load_label address || true
+  sleep 1
+  mac_load_label "xray.$id" || return 1
+  sleep 1
+  mac_load_label "rathole.$id" || return 1
+}
+mac_stop_client_profile_services() {
+  local id="$1"
+  mac_stop_label "rathole.$id"
+  mac_stop_label "xray.$id"
+}
+mac_restart_client_profile_services() {
+  local id="$1"
+  mac_stop_client_profile_services "$id"
+  sleep 1
+  mac_load_label "xray.$id" || return 1
+  sleep 1
+  mac_load_label "rathole.$id" || return 1
+}
+mac_disable_client_profile_services() {
+  local id="$1" label plist
+  mac_stop_client_profile_services "$id"
+  for label in "com.tunnel.xray.$id" "com.tunnel.rathole.$id"; do
+    plist="$MAC_DAEMON_DIR/$label.plist"
+    rm -f "$plist" 2>/dev/null || true
+  done
 }
 mac_stop_server_services() { mac_stop_label singbox; mac_stop_label xray; mac_stop_label rathole; }
-mac_stop_client_services() { mac_stop_label rathole; mac_stop_label xray; }
+mac_stop_client_services() {
+  local id
+  for id in $(profile_ids); do
+    mac_stop_client_profile_services "$id"
+  done
+}
 mac_restart_server_services() { mac_stop_server_services; sleep 1; mac_start_server_services; }
 mac_restart_client_services() { mac_stop_client_services; sleep 1; mac_start_client_services; }
 
@@ -1304,6 +1620,10 @@ win_task_exists() {
   local task="$1"
   MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' schtasks /Query /TN "$task" >/dev/null 2>&1
 }
+win_delete_task() {
+  local task="$1"
+  MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' schtasks /Delete /TN "$task" /F >/dev/null 2>&1 || true
+}
 win_write_server_tasks() {
   local wb wx wr ws
   wb="$(cygpath -w "$BIN_DIR")"
@@ -1314,14 +1634,43 @@ win_write_server_tasks() {
   win_create_task_xml "Tunnel-Xray" "$wb\\xray.exe" "run -config \"$wx\\config.json\"" 3 || die "创建计划任务 Tunnel-Xray 失败"
   win_create_task_xml "Tunnel-SingBox" "$wb\\sing-box.exe" "run -c \"$ws\\config.json\"" 6 || die "创建计划任务 Tunnel-SingBox 失败"
 }
-win_write_client_tasks() {
-  local wb wx wr
+win_write_client_base_tasks() {
+  win_create_task_xml "Tunnel-Address" "cmd.exe" "/c \"$WIN_ROOT\\bin\\tunnel-address.cmd\"" 0 || die "创建计划任务 Tunnel-Address 失败"
+}
+
+win_write_client_profile_tasks() {
+  local id="$1" wb wx wr
   wb="$(cygpath -w "$BIN_DIR")"
   wx="$(cygpath -w "$ETC_XRAY")"
   wr="$(cygpath -w "$ETC_RATHOLE")"
-  win_create_task_xml "Tunnel-Address" "cmd.exe" "/c \"$WIN_ROOT\\bin\\tunnel-address.cmd\"" 0 || die "创建计划任务 Tunnel-Address 失败"
-  win_create_task_xml "Tunnel-Xray" "$wb\\xray.exe" "run -config \"$wx\\config.json\"" 3 || die "创建计划任务 Tunnel-Xray 失败"
-  win_create_task_xml "Tunnel-Rathole" "$wb\\rathole.exe" "\"$wr\\client.toml\"" 8 || die "创建计划任务 Tunnel-Rathole 失败"
+  win_create_task_xml "Tunnel-Xray-$id" "$wb\\xray.exe" "run -config \"$wx\\clients\\$id\\config.json\"" 3 || die "创建计划任务 Tunnel-Xray-$id 失败"
+  win_create_task_xml "Tunnel-Rathole-$id" "$wb\\rathole.exe" "\"$wr\\clients\\$id\\client.toml\"" 8 || die "创建计划任务 Tunnel-Rathole-$id 失败"
+}
+
+win_start_client_profile_services() {
+  local id="$1"
+  win_run_task "Tunnel-Address" || true
+  sleep 1
+  win_run_task "Tunnel-Xray-$id" || return 1
+  sleep 1
+  win_run_task "Tunnel-Rathole-$id" || return 1
+}
+win_stop_client_profile_services() {
+  local id="$1"
+  win_end_task "Tunnel-Rathole-$id"
+  win_end_task "Tunnel-Xray-$id"
+  sleep 1
+}
+win_restart_client_profile_services() {
+  local id="$1"
+  win_stop_client_profile_services "$id"
+  win_start_client_profile_services "$id"
+}
+win_disable_client_profile_services() {
+  local id="$1"
+  win_stop_client_profile_services "$id"
+  win_delete_task "Tunnel-Xray-$id"
+  win_delete_task "Tunnel-Rathole-$id"
 }
 win_start_server_services() {
   win_run_task "Tunnel-Rathole" || return 1
@@ -1331,14 +1680,25 @@ win_start_server_services() {
   win_run_task "Tunnel-SingBox" || return 1
 }
 win_start_client_services() {
+  local id
   win_run_task "Tunnel-Address" || true
+  for id in $(profile_ids); do
+    win_run_task "Tunnel-Xray-$id" || return 1
+  done
   sleep 1
-  win_run_task "Tunnel-Xray" || return 1
-  sleep 1
-  win_run_task "Tunnel-Rathole" || return 1
+  for id in $(profile_ids); do
+    win_run_task "Tunnel-Rathole-$id" || return 1
+  done
 }
 win_stop_server_services() { win_end_task "Tunnel-SingBox"; win_end_task "Tunnel-Xray"; win_end_task "Tunnel-Rathole"; sleep 1; }
-win_stop_client_services() { win_end_task "Tunnel-Rathole"; win_end_task "Tunnel-Xray"; sleep 1; }
+win_stop_client_services() {
+  local id
+  for id in $(profile_ids); do
+    win_end_task "Tunnel-Rathole-$id"
+    win_end_task "Tunnel-Xray-$id"
+  done
+  sleep 1
+}
 win_restart_server_services() { win_stop_server_services; win_start_server_services; }
 win_restart_client_services() { win_stop_client_services; win_start_client_services; }
 
@@ -1350,11 +1710,51 @@ write_server_service_files() {
     windows) win_write_server_tasks ;;
   esac
 }
-write_client_service_files() {
+write_client_base_service_files() {
   case "$OS_KIND" in
-    linux) linux_write_client_units ;;
-    macos) mac_write_client_plists ;;
-    windows) win_write_client_tasks ;;
+    linux) linux_write_client_base_units ;;
+    macos) mac_write_client_base_plists ;;
+    windows) win_write_client_base_tasks ;;
+  esac
+}
+write_client_profile_service_files() {
+  local id="$1"
+  case "$OS_KIND" in
+    linux) linux_write_client_profile_services "$id" ;;
+    macos) mac_write_client_profile_plists "$id" ;;
+    windows) win_write_client_profile_tasks "$id" ;;
+  esac
+}
+start_client_profile_services() {
+  local id="$1"
+  case "$OS_KIND" in
+    linux) linux_start_client_profile_services "$id" ;;
+    macos) mac_start_client_profile_services "$id" ;;
+    windows) win_start_client_profile_services "$id" ;;
+  esac
+}
+stop_client_profile_services() {
+  local id="$1"
+  case "$OS_KIND" in
+    linux) linux_stop_client_profile_services "$id" ;;
+    macos) mac_stop_client_profile_services "$id" ;;
+    windows) win_stop_client_profile_services "$id" ;;
+  esac
+}
+restart_client_profile_services() {
+  local id="$1"
+  case "$OS_KIND" in
+    linux) linux_restart_client_profile_services "$id" ;;
+    macos) mac_restart_client_profile_services "$id" ;;
+    windows) win_restart_client_profile_services "$id" ;;
+  esac
+}
+disable_client_profile_services() {
+  local id="$1"
+  case "$OS_KIND" in
+    linux) linux_disable_client_profile_services "$id" ;;
+    macos) mac_disable_client_profile_services "$id" ;;
+    windows) win_disable_client_profile_services "$id" ;;
   esac
 }
 start_server_services() {
@@ -1447,10 +1847,13 @@ check_existing_conflicts() {
     "$SELF_INSTALL"; do
     if [ -e "$p" ]; then existing="$existing $p"; fi
   done
+  if [ -d "$ETC_XRAY/clients" ] && [ -n "$(ls -A "$ETC_XRAY/clients" 2>/dev/null || true)" ]; then existing="$existing $ETC_XRAY/clients"; fi
+  if [ -d "$ETC_RATHOLE/clients" ] && [ -n "$(ls -A "$ETC_RATHOLE/clients" 2>/dev/null || true)" ]; then existing="$existing $ETC_RATHOLE/clients"; fi
   if [ "$OS_KIND" = "linux" ]; then
     for p in \
       "$LINUX_SYSTEMD_DIR/xray.service" "$LINUX_SYSTEMD_DIR/rathole-server.service" \
       "$LINUX_SYSTEMD_DIR/rathole-client.service" "$LINUX_SYSTEMD_DIR/sing-box.service" \
+      "$LINUX_SYSTEMD_DIR/xray-client@.service" "$LINUX_SYSTEMD_DIR/rathole-client@.service" \
       "$LINUX_SYSTEMD_DIR/tunnel-address.service" \
       "$LINUX_SYSTEMD_DIR/wg-sampler.service" "$LINUX_SYSTEMD_DIR/wg-sampler.timer"; do
       if [ -e "$p" ]; then existing="$existing $p"; fi
@@ -1591,9 +1994,9 @@ deploy_server() {
 }
 
 deploy_client() {
-  local token saddr sport oldvip tmp
+  local token saddr sport pid pid_default idx sp rp tmp
   info ""
-  info "=== 部署客户端 (node) ==="
+  info "=== 部署客户端 (node) — 多服务器多活模式 ==="
   check_existing_conflicts client
   prompt "粘贴服务端生成的客户端注册令牌 (一行 base64)" ""
   token="$REPLY"
@@ -1607,23 +2010,21 @@ deploy_client() {
   sport="$REPLY"
   port_ok "$sport" || die "服务端端口无效: $sport"
 
-  TUN_ROLE="client"
-  TUN_NAME="$E_NAME"
-  TUN_NET="$E_NET"
-  TUN_VIP="$E_VIP"
-  TUN_SERVER_ADDR="$saddr"
-  TUN_PORT="$sport"
-  TUN_SNI="$E_SNI"
-  TUN_REALITY_PUBLIC="$E_REALITY_PUBLIC"
-  TUN_SHORT_ID="$E_SHORT_ID"
-  TUN_SPIDER_X="$E_SPIDER_X"
-  TUN_UUID="$E_UUID"
-  TUN_RATHOLE_TOKEN="$E_RATHOLE_TOKEN"
-  TUN_SOCKS_USER="$E_SOCKS_USER"
-  TUN_SOCKS_PASS="$E_SOCKS_PASS"
+  pid_default="$E_NAME"
+  if profile_exists "$pid_default"; then
+    local n=2
+    while profile_exists "$E_NAME-$n"; do n=$((n + 1)); done
+    pid_default="$E_NAME-$n"
+  fi
+  prompt "本机配置名称 (用于区分多个服务器，小写字母/数字/内部 -)" "$pid_default"
+  pid="$REPLY"
+  name_ok "$pid" || die "本机配置名称无效: $pid"
+  profile_exists "$pid" && die "本机配置名称已存在: $pid"
 
-  preflight_client_fresh
-  info "本脚本不会修改现有防火墙；请确保客户端能出站访问 ${TUN_SERVER_ADDR}:${TUN_PORT}。"
+  idx="$(next_profile_index)" || die "本机配置数量已达上限"
+  preflight_client_profile "$E_VIP" "$E_NET" "$idx"
+  info "本脚本不会修改现有防火墙；请确保客户端能出站访问 ${saddr}:${sport}。"
+  info "新服务器将使用本地端口: SOCKS=$((1080 + idx)) rathole=$((17000 + idx))"
 
   info "检查并下载/校验锁定版本二进制..."
   install_component xray
@@ -1635,25 +2036,31 @@ deploy_client() {
   fi
 
   install_services_common_dirs
+  mkdir -p "$PROFILES_DIR" "$ETC_XRAY/clients" "$ETC_RATHOLE/clients" || die "无法创建配置目录"
+  set_profile_from_enroll "$pid" "$idx" "$saddr" "$sport"
+  save_client_state_v2
+
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/tunnel-cfg.XXXXXX")" || die "mktemp 失败"
-  generate_client_configs_to "$tmp"
+  generate_client_profile_configs_to "$tmp" "$pid"
   validate_configs_to "$tmp" client
-  apply_configs_to "$tmp" client
+  apply_client_profile_configs_to "$tmp" "$pid"
   rm -rf "$tmp"
 
-  save_client_state
   install_self_copy
-  write_client_service_files
-  oldvip="$TUN_VIP"
-  address_add_ip "$oldvip"
+  address_apply_all_profiles
+  write_client_base_service_files
+  write_client_profile_service_files "$pid"
   info "启动客户端服务..."
-  start_client_services || die "启动客户端服务失败；请检查状态/日志（状态已保存，可进入维护模式修复）"
+  start_client_profile_services "$pid" || die "启动客户端服务失败；请检查状态/日志（状态已保存，可进入维护模式修复）"
 
-  if wait_port 17000 5; then ok "客户端 Xray 已监听 127.0.0.1:17000"; else warn "暂未检测到 127.0.0.1:17000"; fi
-  if wait_port 1080 5; then ok "客户端 Xray SOCKS 已监听 127.0.0.1:1080"; else warn "暂未检测到 127.0.0.1:1080"; fi
+  sp=$((1080 + idx))
+  rp=$((17000 + idx))
+  if wait_port "$rp" 5; then ok "客户端 Xray 已监听 127.0.0.1:$rp"; else warn "暂未检测到 127.0.0.1:$rp"; fi
+  if wait_port "$sp" 5; then ok "客户端 Xray SOCKS 已监听 127.0.0.1:$sp"; else warn "暂未检测到 127.0.0.1:$sp"; fi
   ok "客户端部署完成（重启后由系统服务自动启动）。"
-  info "客户端: $TUN_NAME  VIP: $TUN_VIP  服务端: $TUN_SERVER_ADDR:$TUN_PORT"
-  info "请在 hub 上验证: curl http://$TUN_VIP:<业务端口>/（业务需监听 $TUN_VIP 或 0.0.0.0）"
+  info "本机配置: $pid  客户端名称: $P_NAME  VIP: $P_VIP  服务端: $saddr:$sport"
+  info "请在对应 hub 上验证: curl http://$P_VIP:<业务端口>/（业务需监听 $P_VIP 或 0.0.0.0）"
+  info "后续可在维护模式继续添加更多服务器（多活），互不影响。"
 }
 
 # ---------------------------------------------------------------------------
@@ -1680,27 +2087,6 @@ show_server_status() {
   service_state_line "local" singbox
   if port_in_use "$TUN_PORT"; then info "  端口 TCP $TUN_PORT: LISTEN" ; else info "  端口 TCP $TUN_PORT: 未监听"; fi
   if port_in_use 10085; then info "  端口 127.0.0.1:10085: LISTEN"; else info "  端口 127.0.0.1:10085: 未监听"; fi
-  if [ -x "$WG_BIN" ]; then
-    info "状态命令: sudo wg"
-  fi
-}
-
-show_client_status() {
-  info "角色: 客户端 (node)"
-  info "客户端名称: $TUN_NAME    VIP: $TUN_VIP"
-  info "服务端: $TUN_SERVER_ADDR:$TUN_PORT    SNI: $TUN_SNI"
-  info "服务状态:"
-  if [ "$OS_KIND" = "linux" ]; then
-    service_state_line "local" address
-    service_state_line "local" xray
-    service_state_line "local" rathole-client
-  else
-    service_state_line "local" xray
-    service_state_line "local" rathole
-  fi
-  if port_in_use 1080; then info "  端口 127.0.0.1:1080: LISTEN"; else info "  端口 127.0.0.1:1080: 未监听"; fi
-  if port_in_use 17000; then info "  端口 127.0.0.1:17000: LISTEN"; else info "  端口 127.0.0.1:17000: 未监听"; fi
-  if address_present "$TUN_VIP"; then info "  回环 VIP $TUN_VIP: 已配置"; else warn "  回环 VIP $TUN_VIP: 未检测到"; fi
 }
 
 maintenance_add_client() {
@@ -1843,6 +2229,7 @@ maintenance_server() {
     info "7) 修改 REALITY 目标域名 (当前 $TUN_SNI)"
     info "8) 修改客户端连接地址 (当前 $TUN_PUBLIC_ADDR)"
     info "9) 重启全部服务"
+    info "10) 一键卸载服务端隧道"
     info "0) 退出"
     read -r -p "请选择: " choice || exit 1
     case "$choice" in
@@ -1859,86 +2246,377 @@ maintenance_server() {
           if restart_server_services; then ok "服务已重启"; show_server_status; else warn "重启失败，请检查服务日志"; fi
         fi
         ;;
+      10) uninstall_tunnel ;;
       0|q|Q) return 0 ;;
       *) info "无效选择" ;;
     esac
   done
 }
 
+
+show_client_status() {
+  local id pname vip server port idx sp rp state
+  info "角色: 客户端 (node) — 多服务器多活模式"
+  info "已配置服务器数量: $(profile_count)"
+  if [ "$OS_KIND" = "linux" ]; then service_state_line "local" address; fi
+  while IFS="$(printf '\t')" read -r id pname vip server port idx; do
+    [ -n "${id:-}" ] || continue
+    sp=$((1080 + 10#$idx))
+    rp=$((17000 + 10#$idx))
+    info ""
+    info "配置 [$id]  客户端名=$pname  VIP=$vip  服务端=$server:$port"
+    info "  本地 SOCKS=127.0.0.1:$sp  rathole-in=127.0.0.1:$rp"
+    case "$OS_KIND" in
+      linux)
+        if systemctl is-active --quiet "xray-client@$id.service" 2>/dev/null; then state="active"; else state="inactive"; fi
+        info "  xray-client@$id: $state"
+        if systemctl is-active --quiet "rathole-client@$id.service" 2>/dev/null; then state="active"; else state="inactive"; fi
+        info "  rathole-client@$id: $state"
+        ;;
+      macos)
+        if launchctl print "system/com.tunnel.xray.$id" >/dev/null 2>&1; then state="loaded"; else state="not-loaded"; fi
+        info "  xray.$id: $state"
+        if launchctl print "system/com.tunnel.rathole.$id" >/dev/null 2>&1; then state="loaded"; else state="not-loaded"; fi
+        info "  rathole.$id: $state"
+        ;;
+      windows)
+        if win_task_exists "Tunnel-Xray-$id"; then state="task-exists"; else state="task-missing"; fi
+        info "  Tunnel-Xray-$id: $state"
+        if win_task_exists "Tunnel-Rathole-$id"; then state="task-exists"; else state="task-missing"; fi
+        info "  Tunnel-Rathole-$id: $state"
+        ;;
+    esac
+    if port_in_use "$sp"; then info "  端口 127.0.0.1:$sp: LISTEN"; else warn "  端口 127.0.0.1:$sp: 未监听"; fi
+    if port_in_use "$rp"; then info "  端口 127.0.0.1:$rp: LISTEN"; else warn "  端口 127.0.0.1:$rp: 未监听"; fi
+    if address_present "$vip"; then info "  回环 VIP $vip: 已配置"; else warn "  回环 VIP $vip: 未检测到"; fi
+  done < <(client_profile_rows)
+}
+
+maintenance_list_client_profiles() {
+  local id pname vip server port idx
+  info "当前本机配置的服务器:"
+  while IFS="$(printf '\t')" read -r id pname vip server port idx; do
+    [ -n "${id:-}" ] || continue
+    info "  [$id] 服务端=$server:$port VIP=$vip 本地端口=$((1080 + 10#$idx))/$((17000 + 10#$idx)) 客户端名=$pname"
+  done < <(client_profile_rows)
+}
+
+choose_client_profile() {
+  SELECTED_PROFILE=""
+  maintenance_list_client_profiles
+  prompt "请选择本机配置名称" ""
+  SELECTED_PROFILE="$REPLY"
+  profile_exists "$SELECTED_PROFILE" || die "本机配置不存在: $SELECTED_PROFILE"
+  profile_load "$SELECTED_PROFILE" || die "无法读取配置: $SELECTED_PROFILE"
+}
+
+add_client_profile_interactive() {
+  local token saddr sport pid_default pid idx sp rp vips
+  prompt "粘贴服务端生成的客户端注册令牌 (一行 base64)" ""
+  token="$REPLY"
+  [ -n "$token" ] || die "注册令牌不能为空"
+  decode_enroll_token "$token" || die "注册令牌无效或损坏"
+  prompt "服务端地址 (IP 或域名)" "$E_SERVER_ADDR"
+  saddr="$REPLY"
+  host_ok "$saddr" || die "服务端地址无效: $saddr"
+  prompt "服务端端口" "$E_PORT"
+  sport="$REPLY"
+  port_ok "$sport" || die "服务端端口无效: $sport"
+
+  pid_default="$E_NAME"
+  if profile_exists "$pid_default"; then
+    local n=2
+    while profile_exists "$E_NAME-$n"; do n=$((n + 1)); done
+    pid_default="$E_NAME-$n"
+  fi
+  prompt "本机配置名称 (用于区分多个服务器)" "$pid_default"
+  pid="$REPLY"
+  name_ok "$pid" || die "本机配置名称无效: $pid"
+  profile_exists "$pid" && die "本机配置名称已存在: $pid"
+
+  idx="$(next_profile_index)" || die "本机配置数量已达上限"
+  preflight_client_profile "$E_VIP" "$E_NET" "$idx"
+  sp=$((1080 + idx))
+  rp=$((17000 + idx))
+  info "新增服务器不会重启其他已有连接；新配置将使用本地端口 SOCKS=$sp rathole-in=$rp，VIP=$E_VIP"
+
+  backup_configs >/dev/null || true
+  set_profile_from_enroll "$pid" "$idx" "$saddr" "$sport"
+  generate_client_profile_configs_to "$TMP_DIR/new-profile-$pid" "$pid"
+  validate_configs_to "$TMP_DIR/new-profile-$pid" client
+  apply_client_profile_configs_to "$TMP_DIR/new-profile-$pid" "$pid"
+  save_client_state_v2
+  install_self_copy
+  address_apply_all_profiles
+  write_client_base_service_files
+  write_client_profile_service_files "$pid"
+  start_client_profile_services "$pid" || die "新服务器配置已保存，但启动服务失败；请检查状态/日志后重试"
+  ok "已添加服务器配置 [$pid]"
+  print_profile_brief "$pid"
+  if wait_port "$sp" 5; then ok "本地 SOCKS 127.0.0.1:$sp 已监听"; else warn "暂未检测到 127.0.0.1:$sp"; fi
+  if wait_port "$rp" 5; then ok "本地 rathole-in 127.0.0.1:$rp 已监听"; else warn "暂未检测到 127.0.0.1:$rp"; fi
+}
+
 maintenance_change_client_server() {
-  local saddr sport oldaddr oldport
-  oldaddr="$TUN_SERVER_ADDR"; oldport="$TUN_PORT"
-  prompt "新的服务端地址 (IP 或域名)" "$TUN_SERVER_ADDR"
+  local id saddr sport oldaddr oldport
+  choose_client_profile
+  id="$SELECTED_PROFILE"
+  oldaddr="$P_SERVER_ADDR"
+  oldport="$P_PORT"
+  prompt "新的服务端地址 (IP 或域名)" "$P_SERVER_ADDR"
   saddr="$REPLY"
   host_ok "$saddr" || die "服务端地址无效"
-  prompt "新的服务端端口" "$TUN_PORT"
+  prompt "新的服务端端口" "$P_PORT"
   sport="$REPLY"
   port_ok "$sport" || die "服务端端口无效"
   [ "$saddr" = "$oldaddr" ] && [ "$sport" = "$oldport" ] && { info "服务端地址和端口未变化"; return 0; }
-  if ! confirm "修改服务端为 $saddr:$sport 并重启客户端服务？" Y; then info "已取消"; return 0; fi
-  TUN_SERVER_ADDR="$saddr"; TUN_PORT="$sport"
+  if ! confirm "修改配置 [$id] 的服务端为 $saddr:$sport 并重启该配置对应服务？" Y; then info "已取消"; return 0; fi
   backup_configs >/dev/null || true
-  regenerate_client_configs
-  save_client_state
-  restart_client_services || die "重启客户端服务失败；请检查状态/日志"
-  ok "已更新服务端地址为 $TUN_SERVER_ADDR:$TUN_PORT 并重启客户端服务。"
+  P_SERVER_ADDR="$saddr"
+  P_PORT="$sport"
+  profile_save_current
+  regenerate_client_profile_configs "$id"
+  restart_client_profile_services "$id" || die "重启 [$id] 服务失败；请检查状态/日志"
+  ok "配置 [$id] 已更新为服务端 $saddr:$sport，其他服务器连接未重启。"
 }
 
 maintenance_reimport_client_token() {
-  local token saddr sport oldvip newvip
-  oldvip="$TUN_VIP"
+  local id token saddr sport oldvip newvip idx
+  choose_client_profile
+  id="$SELECTED_PROFILE"
+  oldvip="$P_VIP"
+  idx="$P_INDEX"
   prompt "粘贴新的客户端注册令牌 (一行 base64)" ""
   token="$REPLY"
   decode_enroll_token "$token" || die "注册令牌无效"
-  prompt "服务端地址 (IP 或域名)" "$E_SERVER_ADDR"
+  prompt "服务端地址 (IP 或域名)" "$P_SERVER_ADDR"
   saddr="$REPLY"
   host_ok "$saddr" || die "服务端地址无效"
-  prompt "服务端端口" "$E_PORT"
+  prompt "服务端端口" "$P_PORT"
   sport="$REPLY"
   port_ok "$sport" || die "服务端端口无效"
-  if ! confirm "导入新令牌会替换客户端凭据/VIP/密钥并重启客户端服务；继续？" N; then info "已取消"; return 0; fi
-  TUN_NAME="$E_NAME"; TUN_NET="$E_NET"; TUN_VIP="$E_VIP"
-  TUN_SERVER_ADDR="$saddr"; TUN_PORT="$sport"; TUN_SNI="$E_SNI"
-  TUN_REALITY_PUBLIC="$E_REALITY_PUBLIC"; TUN_SHORT_ID="$E_SHORT_ID"; TUN_SPIDER_X="$E_SPIDER_X"
-  TUN_UUID="$E_UUID"; TUN_RATHOLE_TOKEN="$E_RATHOLE_TOKEN"
-  TUN_SOCKS_USER="$E_SOCKS_USER"; TUN_SOCKS_PASS="$E_SOCKS_PASS"
-  newvip="$TUN_VIP"
+  if ! confirm "导入新令牌会替换配置 [$id] 的凭据/VIP/密钥并重启该配置服务；其他服务器连接不受影响。继续？" N; then info "已取消"; return 0; fi
   backup_configs >/dev/null || true
-  regenerate_client_configs
-  save_client_state
-  if [ "$oldvip" != "$newvip" ]; then
+  set_profile_from_enroll "$id" "$idx" "$saddr" "$sport"
+  newvip="$P_VIP"
+  regenerate_client_profile_configs "$id"
+  if [ "$oldvip" != "$newvip" ] && ! profile_vip_used "$oldvip" "$id"; then
     address_remove_ip "$oldvip"
-    address_add_ip "$newvip"
-  else
-    address_add_ip "$newvip"
   fi
-  if [ "$OS_KIND" = "windows" ]; then
-    win_create_task_xml "Tunnel-Address" "cmd.exe" "/c \"$WIN_ROOT\\bin\\tunnel-address.cmd\"" 0 >/dev/null 2>&1 || true
+  address_apply_all_profiles
+  write_client_base_service_files
+  restart_client_profile_services "$id" || die "重启 [$id] 服务失败；请检查状态/日志"
+  ok "配置 [$id] 已重新导入：客户端名=$P_NAME VIP=$P_VIP 服务端=$P_SERVER_ADDR:$P_PORT"
+}
+
+maintenance_remove_client_profile() {
+  local id oldvip count
+  choose_client_profile
+  id="$SELECTED_PROFILE"
+  oldvip="$P_VIP"
+  count="$(profile_count)"
+  [ "$count" -gt 1 ] || die "至少保留一个服务器配置；如要全部移除请使用一键卸载"
+  if ! confirm "删除本机配置 [$id]（停止该服务器连接；其他服务器连接不受影响）？" N; then info "已取消"; return 0; fi
+  backup_configs >/dev/null || true
+  disable_client_profile_services "$id"
+  rm -f "$PROFILES_DIR/$id.conf"
+  rm -rf "$ETC_XRAY/clients/$id" "$ETC_RATHOLE/clients/$id"
+  if ! profile_vip_used "$oldvip"; then
+    address_remove_ip "$oldvip"
   fi
-  restart_client_services || die "重启客户端服务失败；请检查状态/日志"
-  ok "已重新导入客户端配置：$TUN_NAME VIP=$TUN_VIP 服务端=$TUN_SERVER_ADDR:$TUN_PORT"
+  address_apply_all_profiles
+  write_client_base_service_files
+  ok "已删除服务器配置 [$id]；其他配置保持运行。"
+}
+
+maintenance_restart_all_client_profiles() {
+  local id
+  if ! confirm "重启客户端全部 $(profile_count) 个服务器连接？所有隧道连接会短暂中断。" N; then
+    return 0
+  fi
+  for id in $(profile_ids); do
+    restart_client_profile_services "$id" || { warn "重启配置 [$id] 失败"; return 1; }
+  done
+  ok "已重启全部客户端服务器连接"
+}
+
+# Upgrade the version-1 single-server client state to the v2 multi-profile state.
+migrate_client_v1_to_v2() {
+  local id ts bk oldvip
+  [ "${TUN_ROLE:-}" = "client" ] || return 0
+  [ "$(profile_count)" -eq 0 ] || return 0
+  [ -n "${TUN_SERVER_ADDR:-}" ] || return 0
+  info "检测到旧版单服务器客户端状态，正在自动升级为多服务器多活格式..."
+  id="${TUN_NAME:-client}"
+  name_ok "$id" || id="client"
+  [ -f "$PROFILES_DIR/$id.conf" ] && id="${id}-legacy"
+  ts="$(date +%Y%m%d-%H%M%S)"
+  bk="$ROOT/legacy-v1-backup-$ts"
+  mkdir -p "$bk" || die "无法创建备份目录 $bk"
+  chmod 700 "$bk" 2>/dev/null || true
+  cp "$STATE_FILE" "$bk/state.conf" 2>/dev/null || true
+
+  case "$OS_KIND" in
+    linux)
+      systemctl disable --now rathole-client.service xray.service tunnel-address.service >/dev/null 2>&1 || true
+      for f in "$ETC_XRAY/config.json" "$ETC_RATHOLE/client.toml" \
+        "$LINUX_SYSTEMD_DIR/xray.service" "$LINUX_SYSTEMD_DIR/rathole-client.service" \
+        "$LINUX_SYSTEMD_DIR/tunnel-address.service"; do
+        [ -e "$f" ] && mv "$f" "$bk/$(printf '%s' "$f" | tr '/' '_')" 2>/dev/null || true
+      done
+      systemctl daemon-reload >/dev/null 2>&1 || true
+      ;;
+    macos)
+      mac_stop_label rathole; mac_stop_label xray; mac_stop_label address
+      for f in "$ETC_XRAY/config.json" "$ETC_RATHOLE/client.toml" \
+        "$MAC_DAEMON_DIR/com.tunnel.xray.plist" "$MAC_DAEMON_DIR/com.tunnel.rathole.plist" \
+        "$MAC_DAEMON_DIR/com.tunnel.address.plist"; do
+        [ -e "$f" ] && mv "$f" "$bk/$(basename "$f")" 2>/dev/null || true
+      done
+      ;;
+    windows)
+      win_end_task "Tunnel-Rathole"; win_end_task "Tunnel-Xray"
+      win_delete_task "Tunnel-Rathole"; win_delete_task "Tunnel-Xray"; win_delete_task "Tunnel-Address"
+      for f in "$ETC_XRAY/config.json" "$ETC_RATHOLE/client.toml"; do
+        [ -e "$f" ] && mv "$f" "$bk/$(basename "$f")" 2>/dev/null || true
+      done
+      ;;
+  esac
+
+  P_ID="$id"
+  P_INDEX=0
+  P_NAME="$TUN_NAME"
+  P_NET="$TUN_NET"
+  P_VIP="$TUN_VIP"
+  P_SERVER_ADDR="$TUN_SERVER_ADDR"
+  P_PORT="$TUN_PORT"
+  P_SNI="$TUN_SNI"
+  P_REALITY_PUBLIC="$TUN_REALITY_PUBLIC"
+  P_SHORT_ID="$TUN_SHORT_ID"
+  P_SPIDER_X="$TUN_SPIDER_X"
+  P_UUID="$TUN_UUID"
+  P_RATHOLE_TOKEN="$TUN_RATHOLE_TOKEN"
+  P_SOCKS_USER="$TUN_SOCKS_USER"
+  P_SOCKS_PASS="$TUN_SOCKS_PASS"
+  profile_save_current
+  save_client_state_v2
+  regenerate_client_profile_configs "$id"
+  install_self_copy
+  oldvip="$P_VIP"
+  address_apply_all_profiles
+  write_client_base_service_files
+  write_client_profile_service_files "$id"
+  start_client_profile_services "$id" || die "旧版客户端升级失败；备份位于 $bk"
+  ok "旧版客户端已升级为多服务器多活格式（配置 [$id]）；原文件备份位于 $bk"
+}
+
+uninstall_confirm() {
+  local what="$1"
+  info "即将停止并删除本脚本安装的$what：服务、配置、二进制、状态文件都会移除。"
+  info "不会修改已有防火墙、云安全组、路由、nginx/SSH 等其他业务。"
+  prompt "输入 UNINSTALL 确认卸载（其他任意输入取消）" ""
+  [ "$REPLY" = "UNINSTALL" ]
+}
+
+uninstall_server() {
+  local p
+  case "$OS_KIND" in
+    linux)
+      systemctl disable --now sing-box.service xray.service rathole-server.service wg-sampler.timer wg-sampler.service >/dev/null 2>&1 || true
+      for p in "$LINUX_SYSTEMD_DIR/xray.service" "$LINUX_SYSTEMD_DIR/rathole-server.service" \
+        "$LINUX_SYSTEMD_DIR/sing-box.service" "$LINUX_SYSTEMD_DIR/wg-sampler.service" \
+        "$LINUX_SYSTEMD_DIR/wg-sampler.timer"; do
+        rm -f "$p" 2>/dev/null || true
+      done
+      systemctl daemon-reload >/dev/null 2>&1 || true
+      ;;
+    macos)
+      mac_stop_server_services
+      rm -f "$MAC_DAEMON_DIR/com.tunnel.xray.plist" "$MAC_DAEMON_DIR/com.tunnel.rathole.plist" \
+        "$MAC_DAEMON_DIR/com.tunnel.singbox.plist" "$MAC_DAEMON_DIR/com.tunnel.address.plist" 2>/dev/null || true
+      ;;
+    windows)
+      win_stop_server_services
+      win_delete_task "Tunnel-SingBox"; win_delete_task "Tunnel-Xray"; win_delete_task "Tunnel-Rathole"; win_delete_task "Tunnel-Address"
+      ;;
+  esac
+  rm -f "$ETC_XRAY/config.json" "$ETC_RATHOLE/server.toml" "$ETC_RATHOLE/client.toml" "$ETC_SINGBOX/config.json" 2>/dev/null || true
+  rm -f "$BIN_DIR/xray$EXE_SUFFIX" "$BIN_DIR/rathole$EXE_SUFFIX" "$BIN_DIR/sing-box$EXE_SUFFIX" 2>/dev/null || true
+  [ "$OS_KIND" != "windows" ] && rm -f "$SELF_INSTALL" 2>/dev/null || true
+  if [ "$OS_KIND" != "windows" ]; then
+    rmdir "$ETC_XRAY" "$ETC_RATHOLE" "$ETC_SINGBOX" 2>/dev/null || true
+    rm -rf "$LOG_DIR" 2>/dev/null || true
+  fi
+  rm -rf "$ROOT" 2>/dev/null || true
+}
+
+uninstall_client() {
+  local id vip
+  for id in $(profile_ids); do
+    disable_client_profile_services "$id"
+  done
+  for vip in $(client_profile_vips); do
+    address_remove_ip "$vip"
+  done
+  case "$OS_KIND" in
+    linux)
+      systemctl disable --now tunnel-address.service >/dev/null 2>&1 || true
+      rm -f "$LINUX_SYSTEMD_DIR/xray-client@.service" "$LINUX_SYSTEMD_DIR/rathole-client@.service" \
+        "$LINUX_SYSTEMD_DIR/tunnel-address.service" 2>/dev/null || true
+      systemctl daemon-reload >/dev/null 2>&1 || true
+      ;;
+    macos)
+      mac_stop_label address
+      rm -f "$MAC_DAEMON_DIR/com.tunnel.address.plist" 2>/dev/null || true
+      rm -f "$MAC_DAEMON_DIR"/com.tunnel.xray.*.plist "$MAC_DAEMON_DIR"/com.tunnel.rathole.*.plist 2>/dev/null || true
+      ;;
+    windows)
+      win_delete_task "Tunnel-Address"
+      ;;
+  esac
+  rm -rf "$ETC_XRAY/clients" "$ETC_RATHOLE/clients" 2>/dev/null || true
+  rm -f "$ETC_XRAY/config.json" "$ETC_RATHOLE/client.toml" "$ETC_RATHOLE/server.toml" "$ETC_SINGBOX/config.json" 2>/dev/null || true
+  rm -f "$BIN_DIR/xray$EXE_SUFFIX" "$BIN_DIR/rathole$EXE_SUFFIX" 2>/dev/null || true
+  [ "$OS_KIND" != "windows" ] && rm -f "$SELF_INSTALL" 2>/dev/null || true
+  if [ "$OS_KIND" != "windows" ]; then
+    rmdir "$ETC_XRAY" "$ETC_RATHOLE" "$ETC_SINGBOX" 2>/dev/null || true
+    rm -rf "$LOG_DIR" 2>/dev/null || true
+  fi
+  rm -rf "$ROOT" 2>/dev/null || true
+}
+
+uninstall_tunnel() {
+  local role="${TUN_ROLE:-}"
+  if ! uninstall_confirm "隧道（当前角色: $role）"; then
+    info "已取消卸载"; return 0
+  fi
+  if [ "$role" = "server" ]; then uninstall_server; else uninstall_client; fi
+  ok "卸载完成（防火墙策略未改动；如曾手工修改其他配置请自行核对）"
+  exit 0
 }
 
 maintenance_client() {
   local choice
   while true; do
     info ""
-    info "=== 维护模式：客户端 (node) ==="
-    info "1) 查看状态"
-    info "2) 修改服务端地址/端口 (当前 $TUN_SERVER_ADDR:$TUN_PORT)"
-    info "3) 重新导入注册令牌（更新凭据/VIP/密钥）"
-    info "4) 重启客户端服务"
+    info "=== 维护模式：客户端 (node) — 多服务器多活 ==="
+    info "1) 查看状态与服务器配置列表"
+    info "2) 添加一个服务器（多活，粘贴新注册令牌）"
+    info "3) 修改某个服务器地址/端口"
+    info "4) 重新导入某个服务器的注册令牌"
+    info "5) 删除某个服务器配置"
+    info "6) 重启全部客户端服务器连接"
+    info "7) 一键卸载客户端隧道"
     info "0) 退出"
     read -r -p "请选择: " choice || exit 1
     case "$choice" in
       1) show_client_status ;;
-      2) maintenance_change_client_server || true ;;
-      3) maintenance_reimport_client_token || true ;;
-      4)
-        if confirm "重启客户端服务？" N; then
-          if restart_client_services; then ok "服务已重启"; show_client_status; else warn "重启失败，请检查服务日志"; fi
-        fi
-        ;;
+      2) add_client_profile_interactive || true ;;
+      3) maintenance_change_client_server || true ;;
+      4) maintenance_reimport_client_token || true ;;
+      5) maintenance_remove_client_profile || true ;;
+      6) maintenance_restart_all_client_profiles || true ;;
+      7) uninstall_tunnel ;;
       0|q|Q) return 0 ;;
       *) info "无效选择" ;;
     esac
@@ -1959,8 +2637,11 @@ Tunnel 单文件部署/维护脚本
 功能:
   - 未安装：CLI 菜单选择部署服务端 (hub) 或客户端 (node)
   - 服务端默认 TCP 8443、虚拟 IP 段 10.0.0.x，可自定义端口/网段/REALITY 目标域名/对外地址
-  - 客户端需粘贴服务端维护模式生成的注册令牌，并可设置连接的服务端地址和端口
-  - 已安装：自动识别服务端/客户端并进入维护模式，可修改常用参数、重启服务
+  - 客户端为多服务器多活模式：粘贴注册令牌添加服务器；每增加一个服务器使用独立的本地端口
+    (SOCKS 1080+序号、rathole-in 17000+序号)，已有服务器连接不需要重启
+  - 已安装：自动识别服务端/客户端并进入维护模式，可修改常用参数、增删服务器、重启服务
+  - 服务端和客户端维护菜单均支持一键卸载（需输入 UNINSTALL 确认）
+  - 菜单/提示中按 Ctrl+C 可立即退出脚本
   - 安装后注册系统服务/Task，重启服务器后自动上线（Linux systemd / macOS launchd / Windows Task Scheduler）
 
 重要:
@@ -1973,6 +2654,9 @@ EOF
 }
 
 main() {
+  TMP_DIR=""
+  trap cleanup_tmp EXIT
+  trap on_interrupt INT TERM
   case "${1:-}" in
     -h|--help) usage; exit 0 ;;
     _boot-address-up)
@@ -1985,7 +2669,6 @@ main() {
   need_root "$@"
   check_dependencies
   TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/tunnel.XXXXXX")" || die "无法创建临时目录"
-  trap 'rm -rf "${TMP_DIR:-}"' EXIT INT TERM
   info "检测到系统: $OS_DESC / $ARCH；安装目录: $ROOT"
 
   if state_exists; then
@@ -1994,6 +2677,13 @@ main() {
     if [ "$TUN_ROLE" = "server" ]; then
       maintenance_server
     else
+      if [ "$(profile_count)" -eq 0 ]; then
+        if [ -n "${TUN_SERVER_ADDR:-}" ]; then
+          migrate_client_v1_to_v2
+        else
+          die "客户端没有可用服务器配置；状态文件异常，请人工检查 $STATE_FILE"
+        fi
+      fi
       maintenance_client
     fi
     return 0
