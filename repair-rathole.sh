@@ -53,7 +53,7 @@ fi
 arch="$(uname -m 2>/dev/null || true)"
 case "$arch" in
   x86_64|amd64) ;;
-  *) die "本修复脚本仅适用于 x86_64/amd64（当前: $arch）" ;;
+  *) die "本修复脚本仅适用于 x86_64/amd64（当前: ${arch}）" ;;
 esac
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -99,7 +99,7 @@ else
 fi
 
 actual_zip="$(sha256_file "$ZIP")"
-[ "$actual_zip" = "$ZIP_SHA" ] || die "$ZIP_NAME SHA-256 校验失败 (期望 $ZIP_SHA，实际 $actual_zip)"
+[ "$actual_zip" = "$ZIP_SHA" ] || die "$ZIP_NAME SHA-256 校验失败 (期望 ${ZIP_SHA}，实际 $actual_zip)"
 ok "zip SHA-256 校验通过"
 
 EXTRACT="$TMP_DIR/extract"
@@ -114,7 +114,7 @@ fi
 NEW_BIN="$EXTRACT/rathole"
 [ -f "$NEW_BIN" ] || die "zip 内未找到 rathole"
 actual_bin="$(sha256_file "$NEW_BIN")"
-[ "$actual_bin" = "$BIN_SHA" ] || die "解压后的 rathole SHA-256 校验失败 (期望 $BIN_SHA，实际 $actual_bin)"
+[ "$actual_bin" = "$BIN_SHA" ] || die "解压后的 rathole SHA-256 校验失败 (期望 ${BIN_SHA}，实际 $actual_bin)"
 chmod 755 "$NEW_BIN"
 ver_check="$("$NEW_BIN" --version 2>&1 || true)"
 if ! printf '%s' "$ver_check" | grep -q "Build Version:.*0\.4\.8"; then
@@ -154,7 +154,7 @@ if [ "$active" -ne 1 ]; then
   systemctl status "$SERVICE.service" --no-pager -l >&2 || true
   printf '\n--- recent journal ---\n' >&2
   journalctl -u "$SERVICE.service" -n 40 --no-pager >&2 || true
-  die "rathole-server 尚未 active；旧二进制已备份到 $BACKUP，请人工检查上述日志"
+  die "rathole-server 尚未 active；旧二进制已备份到 ${BACKUP}，请人工检查上述日志"
 fi
 
 ok "$SERVICE 已 active"
@@ -171,4 +171,4 @@ if have ss; then
 fi
 info ""
 ok "修复完成；客户端会自动重连，稍等几秒后重新查看服务端客户端状态。"
-info "旧二进制备份: $BACKUP（确认新版本长期稳定后再考虑删除）"
+info "旧二进制备份: ${BACKUP}（确认新版本长期稳定后再考虑删除）"

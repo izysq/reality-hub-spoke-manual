@@ -175,7 +175,7 @@ check_dependencies() {
     fi
   fi
   if [ -n "$missing" ]; then
-    die "缺少依赖命令:$missing。本脚本不会自动安装系统软件，请人工确认后安装再重试。"
+    die "缺少依赖命令:${missing}。本脚本不会自动安装系统软件，请人工确认后安装再重试。"
   fi
   if [ "$OS_KIND" = "linux" ]; then
     have systemctl || die "Linux 需要 systemd (systemctl)"
@@ -865,7 +865,7 @@ install_component() {
   local actual
   actual="$(sha256_file "$file")"
   if [ "$actual" != "$ASSET_SHA" ]; then
-    die "$ASSET_NAME SHA-256 校验失败 (期望 $ASSET_SHA，实际 $actual)"
+    die "$ASSET_NAME SHA-256 校验失败 (期望 ${ASSET_SHA}，实际 $actual)"
   fi
   extract="$TMP_DIR/extract-$component"
   rm -rf "$extract"
@@ -1833,7 +1833,7 @@ service_state_line() {
 # ---------------------------------------------------------------------------
 check_root_dir_empty_or_absent() {
   if [ -e "$ROOT" ] && [ -n "$(ls -A "$ROOT" 2>/dev/null || true)" ]; then
-    die "检测到 $ROOT 已存在且非空，但缺少状态文件 $STATE_FILE；拒绝覆盖已有部署。请人工检查。"
+    die "检测到 $ROOT 已存在且非空，但缺少状态文件 ${STATE_FILE}；拒绝覆盖已有部署。请人工检查。"
   fi
 }
 
@@ -2106,7 +2106,7 @@ maintenance_add_client() {
   backup_configs >/dev/null || true
   create_client_file "$cname" "$octet"
   if ! regenerate_server_and_restart; then
-    die "客户端文件已生成，但应用配置或重启服务失败；请检查服务状态后重试重启服务（备份位于 $BACKUP_DIR）"
+    die "客户端文件已生成，但应用配置或重启服务失败；请检查服务状态后重试重启服务（备份位于 ${BACKUP_DIR}）"
   fi
   ok "客户端 [$cname] 已添加，VIP=$TUN_NET.$((10#$octet))"
   print_token "$cname"
@@ -2148,7 +2148,7 @@ maintenance_remove_client() {
   backup_configs >/dev/null || true
   rm -f "$cf"
   if ! regenerate_server_and_restart; then
-    die "客户端文件已删除，但应用配置或重启服务失败；请检查服务状态后人工处理（备份位于 $BACKUP_DIR）"
+    die "客户端文件已删除，但应用配置或重启服务失败；请检查服务状态后人工处理（备份位于 ${BACKUP_DIR}）"
   fi
   ok "已删除客户端 [$cname]"
 }
@@ -2168,7 +2168,7 @@ maintenance_change_server_port() {
   if ! regenerate_server_and_restart; then
     die "应用配置或重启服务失败；备份位于 $BACKUP_DIR"
   fi
-  ok "隧道端口已改为 $TUN_PORT。请为各客户端重新导出令牌并在客户端重新导入/修改端口。"
+  ok "隧道端口已改为 ${TUN_PORT}。请为各客户端重新导出令牌并在客户端重新导入/修改端口。"
 }
 
 maintenance_change_server_net() {
@@ -2202,7 +2202,7 @@ maintenance_change_server_sni() {
   if ! regenerate_server_and_restart; then
     die "应用配置或重启服务失败；备份位于 $BACKUP_DIR"
   fi
-  ok "REALITY 目标域名已改为 $TUN_SNI。请为各客户端重新导出令牌并在客户端重新导入。"
+  ok "REALITY 目标域名已改为 ${TUN_SNI}。请为各客户端重新导出令牌并在客户端重新导入。"
 }
 
 maintenance_change_server_public_addr() {
@@ -2212,7 +2212,7 @@ maintenance_change_server_public_addr() {
   host_ok "$newaddr" || die "服务端地址无效"
   TUN_PUBLIC_ADDR="$newaddr"
   save_server_state
-  ok "对外连接地址已改为 $TUN_PUBLIC_ADDR；后续生成的客户端令牌将使用新地址。已有客户端如需更改请重新导入令牌或修改服务器地址。"
+  ok "对外连接地址已改为 ${TUN_PUBLIC_ADDR}；后续生成的客户端令牌将使用新地址。已有客户端如需更改请重新导入令牌或修改服务器地址。"
 }
 
 maintenance_server() {
@@ -2338,7 +2338,7 @@ add_client_profile_interactive() {
   preflight_client_profile "$E_VIP" "$E_NET" "$idx"
   sp=$((1080 + idx))
   rp=$((17000 + idx))
-  info "新增服务器不会重启其他已有连接；新配置将使用本地端口 SOCKS=$sp rathole-in=$rp，VIP=$E_VIP"
+  info "新增服务器不会重启其他已有连接；新配置将使用本地端口 SOCKS=$sp rathole-in=${rp}，VIP=$E_VIP"
 
   backup_configs >/dev/null || true
   set_profile_from_enroll "$pid" "$idx" "$saddr" "$sport"
@@ -2377,7 +2377,7 @@ maintenance_change_client_server() {
   profile_save_current
   regenerate_client_profile_configs "$id"
   restart_client_profile_services "$id" || die "重启 [$id] 服务失败；请检查状态/日志"
-  ok "配置 [$id] 已更新为服务端 $saddr:$sport，其他服务器连接未重启。"
+  ok "配置 [$id] 已更新为服务端 $saddr:${sport}，其他服务器连接未重启。"
 }
 
 maintenance_reimport_client_token() {
@@ -2512,7 +2512,7 @@ migrate_client_v1_to_v2() {
 
 uninstall_confirm() {
   local what="$1"
-  info "即将停止并删除本脚本安装的$what：服务、配置、二进制、状态文件都会移除。"
+  info "即将停止并删除本脚本安装的${what}：服务、配置、二进制、状态文件都会移除。"
   info "不会修改已有防火墙、云安全组、路由、nginx/SSH 等其他业务。"
   prompt "输入 UNINSTALL 确认卸载（其他任意输入取消）" ""
   [ "$REPLY" = "UNINSTALL" ]
@@ -2587,7 +2587,7 @@ uninstall_client() {
 
 uninstall_tunnel() {
   local role="${TUN_ROLE:-}"
-  if ! uninstall_confirm "隧道（当前角色: $role）"; then
+  if ! uninstall_confirm "隧道（当前角色: ${role}）"; then
     info "已取消卸载"; return 0
   fi
   if [ "$role" = "server" ]; then uninstall_server; else uninstall_client; fi
@@ -2669,11 +2669,11 @@ main() {
   need_root "$@"
   check_dependencies
   TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/tunnel.XXXXXX")" || die "无法创建临时目录"
-  info "检测到系统: $OS_DESC / $ARCH；安装目录: $ROOT"
+  info "检测到系统: $OS_DESC / ${ARCH}；安装目录: $ROOT"
 
   if state_exists; then
     load_state
-    info "检测到已安装隧道，角色: $TUN_ROLE。进入维护模式..."
+    info "检测到已安装隧道，角色: ${TUN_ROLE}。进入维护模式..."
     if [ "$TUN_ROLE" = "server" ]; then
       maintenance_server
     else
