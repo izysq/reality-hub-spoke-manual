@@ -1,0 +1,12 @@
+# secrets / local runtime artifacts
+inventory.json
+inventory.json.*
+*.bak
+*.bak-*
+build/
+build-*/
+.deploy/
+__pycache__/
+*.pyc
+state.conf
+clients/
